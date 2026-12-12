@@ -1,0 +1,1415 @@
+# Zibal payment gateway: full docs for agents
+
+> Everything in this repo in one file. English guides first, then Zibal's official text (Persian).
+
+
+
+---
+<!-- file: AGENTS.md -->
+
+# Zibal payment gateway: rules for coding agents
+
+Copy this file into a project that integrates Zibal (or point your agent at it). The details are in
+[docs/](docs/); this page is the short version.
+
+## The API
+
+- Base URL `https://gateway.zibal.ir`. JSON over HTTPS. HTTP 200 even on refusals: **always read `result`**.
+- `POST /v1/request {merchant, amount, callbackUrl, orderId, description}` → `{trackId, result: 100}`.
+- Browser → `GET /start/{trackId}`: the payment page.
+- Browser ← `GET {callbackUrl}?success=&status=&trackId=&orderId=`.
+- `POST /v1/verify {merchant, trackId}` → `{result: 100, status: 1, amount, refNumber, orderId, paidAt, cardNumber}`.
+- `POST /v1/inquiry {merchant, trackId}` → the payment's `status` at any time.
+- Sandbox: `merchant: "zibal"`, same host.
+- Full reference: [docs/endpoints.md](docs/endpoints.md). Codes: [docs/codes.md](docs/codes.md).
+
+## Must do
+
+1. **Amounts are in rial**, not toman. Minimum 1,000.
+2. **Save the order (amount, `orderId`, `trackId`) before** sending the customer to pay.
+3. **Never trust the callback query.** Use only `trackId` to find the order, then call verify.
+4. **Paid means verify said `result` 100 or 201**, and verify's `amount` and `orderId` match the stored order.
+5. **201 = already verified, with no details.** Treat it as paid; call inquiry for the details.
+6. **Deliver once.** Lock the order row, check it is pending, verify, mark paid and deliver in one transaction.
+7. **Verify fast** (within 20 minutes of payment, or Zibal refunds). Verify inside the callback.
+8. **Add a background job** (every few minutes) for pending orders: inquiry; `status` 2 → verify;
+   -1 → wait; 1 → mark paid; anything else → failed; too old → expired.
+9. **A timeout is not a refusal.** Keep the order pending and retry; verify is safe to repeat.
+10. **`trackId` is 64-bit.** Store it as `bigint` or text.
+11. Empty values come back as `null` or `"-"`.
+
+## The Referer trap (mobile apps and bots)
+
+`/start/{trackId}` needs a `Referer` header whose main domain matches the gateway's registered website
+(and the `callbackUrl`'s domain). Browsers send it when a page on your site links there. **Apps and bots
+send none, and a server 302 does not add one.** The fix: give the app a URL on your own domain that serves
+a tiny HTML page with `Referrer-Policy: origin` which then does `window.location.replace("https://gateway.zibal.ir/start/{trackId}")`.
+The sandbox does not check the Referer, so test this with the real merchant before launch.
+Details and a page template: [docs/pitfalls.md](docs/pitfalls.md#1-the-start-page-needs-a-referer).
+
+## Status in one line
+
+`-1` wait · `2` verify now · `1` paid · anything else failed (`3` = cancelled). Unknown status → keep pending.
+
+## When in doubt
+
+Read Zibal's official text in [docs/official/](docs/official/) (Persian, generated from Zibal's
+OpenAPI file at https://api.zibal.ir/static/helpdocs/ipg.json). Do not guess a code's meaning.
+
+
+---
+<!-- file: docs/flow.md -->
+
+# How a Zibal payment works
+
+Zibal is an Iranian payment gateway (IPG). Your server talks to it with JSON over HTTPS at
+`https://gateway.zibal.ir`. The customer pays on Zibal's own page.
+
+## The four steps
+
+```
+ your server                     customer's browser                 Zibal
+ ───────────                     ──────────────────                 ─────
+ 1. POST /v1/request  ───────────────────────────────────────────▶  gives you a trackId
+ 2.                    send the browser to /start/{trackId}  ────▶  shows the payment page
+                                                                    (needs a Referer from your domain)
+ 3. GET your callbackUrl ◀──────  Zibal sends the browser back   ◀── ?success&status&trackId&orderId
+ 4. POST /v1/verify   ───────────────────────────────────────────▶  the money is now yours
+    (POST /v1/inquiry at any time, to ask how a payment stands)
+```
+
+1. **Request.** Your server sends the amount (in **rial**), your `callbackUrl` and your own `orderId`.
+   Zibal answers with a `trackId`. Save it next to your order. See [endpoints](endpoints.md#1-request-a-payment).
+2. **Start.** Send the customer's browser to `https://gateway.zibal.ir/start/{trackId}`. The browser
+   must arrive with a `Referer` header from your registered domain, or Zibal will not show the page.
+   See [pitfalls](pitfalls.md#1-the-start-page-needs-a-referer).
+3. **Callback.** After paying or cancelling, Zibal sends the browser to your `callbackUrl` with
+   `?success=1|0&status=N&trackId=…&orderId=…`. **Do not trust these values.** Use only `trackId`
+   to find your order.
+4. **Verify.** Your server calls `POST /v1/verify` with the `trackId`. Only `result: 100` (or `201`,
+   already verified) means you got the money. Check that the `amount` is the one you stored, then deliver.
+   Verify soon: an unverified payment goes back to the customer's card (Zibal says within 20 minutes).
+
+**Inquiry** (`POST /v1/inquiry`) tells you the state of a payment at any time, verified or not. Use it
+for payments whose customer never came back to your callback (closed the tab, lost the connection).
+
+## The states a payment goes through
+
+| `status` | meaning | what you do |
+| :--- | :--- | :--- |
+| -1 | waiting for payment | wait; the customer is still on the page (or left) |
+| 2 | paid, not verified | call verify now |
+| 1 | paid and verified | deliver (once) |
+| 3 | cancelled by the customer | mark the order failed |
+| other | failed, refunded or reversed | mark the order failed |
+
+All codes: [codes.md](codes.md).
+
+## A safe design in short
+
+- Store the order with its amount, `orderId` and `trackId` **before** sending the customer to pay.
+- In the callback, look the order up by `trackId`, then verify. Never mark it paid from the query string.
+- Make delivery happen once: lock the order row while you verify and deliver, and skip it if it is already paid.
+- Run a small background job every few minutes: for every order still pending, call inquiry
+  (and verify if its `status` is 2). Give up on orders older than an hour or so.
+- Use the sandbox (`merchant: "zibal"`) while you build. See [sandbox.md](sandbox.md).
+
+There is also a second flavor, **Lazy**, where Zibal calls your callback with a JSON `POST` and you
+verify on another path. See [lazy.md](lazy.md). Most integrations use the normal flow above.
+
+
+---
+<!-- file: docs/endpoints.md -->
+
+# Endpoints
+
+Base URL: `https://gateway.zibal.ir`. Every call is a `POST` with a JSON body, except the start page.
+Every JSON answer has `result` (a number, see [codes.md](codes.md)) and `message` (text).
+Zibal answers HTTP 200 even when it refuses, so **always read `result`**.
+
+Official text (Persian): [official/](official/).
+
+## 1. Request a payment
+
+`POST /v1/request`
+
+| field | type | required | what it is |
+| :--- | :--- | :--- | :--- |
+| `merchant` | string | yes | your gateway's merchant id, from the Zibal panel. Use `zibal` for the sandbox. |
+| `amount` | integer | yes | total in **rial** (1 toman = 10 rial). At least 1,000. At most 4,000,000,000, or less if your gateway has a lower limit. |
+| `callbackUrl` | string | yes | where Zibal sends the customer back. Its domain must match your gateway's registered website. At most 5,000 characters. |
+| `description` | string | | shown in Zibal's reports |
+| `orderId` | string | | your own order id. Zibal gives it back in the callback, verify and inquiry. Make it unique. |
+| `mobile` | string | | the customer's mobile (`09…`). The payment page then offers their saved cards. |
+| `allowedCards` | array of string | | only these 16-digit card numbers may pay |
+| `nationalCode` | string | | 10 digits. The card owner's national code must match, or the payment is refused. |
+| `checkMobileWithCard` | boolean | | check that the card belongs to `mobile` |
+| `percentMode` | integer | | `1` if the split amounts below are percentages. Default `0`. |
+| `feeMode` | integer | | `0`: the fee comes out of the payment. `1`: the fee comes from the wallet linked to the gateway. |
+| `multiplexingInfos` | array of object | | split the money between beneficiaries (تسهیم). Each item has the fields below. |
+| `bankAccount` | string | | in `multiplexingInfos`: the beneficiary's IBAN (شبا) |
+| `subMerchantId` | string | | in `multiplexingInfos`: the beneficiary's id in Zibal (`self` is you) |
+| `amount` | integer | | in `multiplexingInfos`: this beneficiary's share (rial, or percent with `percentMode: 1`) |
+| `wagePayer` | boolean | | in `multiplexingInfos`: the fee is taken from this share (only with `feeMode: 0`) |
+
+```json
+{"merchant": "zibal", "amount": 160000, "callbackUrl": "https://shop.example.com/pay/callback",
+ "orderId": "ORDER-7799", "description": "Order 7799"}
+```
+
+Answer:
+
+```json
+{"trackId": 15966442233311, "result": 100, "message": "success"}
+```
+
+`trackId` is a large integer: keep it as a 64-bit integer or a string. Anything but `result: 100`
+means no payment was opened (common ones: 105 amount too low, 106 bad `callbackUrl` domain,
+115 your server's IP is not allowed). See [codes.md](codes.md#request-results).
+
+If the call times out you do not know whether a payment was opened. That is fine: just open a new one.
+The customer has not paid anything yet.
+
+## 2. Start (the payment page)
+
+`GET /start/{trackId}`. This is a page, not an API call. Send the customer's browser there.
+
+The browser **must** send a `Referer` header whose domain matches your gateway's registered website,
+or Zibal does not show the page. A web page on your site does this for free. A mobile app or a bot
+does not. Read [pitfalls.md](pitfalls.md#1-the-start-page-needs-a-referer) before you build this step.
+
+## 3. Callback (Zibal → your server)
+
+Zibal sends the customer's browser to your `callbackUrl` with a `GET` and this query:
+
+| field | what it is |
+| :--- | :--- |
+| `success` | `1` if the payment went through, else `0` |
+| `trackId` | the payment |
+| `orderId` | your `orderId`, if you sent one |
+| `status` | the payment state (see [codes.md](codes.md#payment-status)) |
+
+Example: `https://shop.example.com/pay/callback?trackId=9900&success=1&status=2&orderId=1`
+
+**Do not trust any of it.** Anyone can open this URL with any values. Use `trackId` only to find your
+order, then call verify. Answer the browser with a redirect to a "payment result" page of your own
+(or a deep link back into your app).
+
+## 4. Verify
+
+`POST /v1/verify`
+
+| field | type | required | what it is |
+| :--- | :--- | :--- | :--- |
+| `merchant` | string | yes | as in request |
+| `trackId` | integer | yes | the payment to verify |
+
+```json
+{"merchant": "zibal", "trackId": 15966442233311}
+```
+
+Answer when it worked (`result: 100`):
+
+| field | what it is |
+| :--- | :--- |
+| `result` | 100 verified now, 201 verified before, 202 not paid. See [codes.md](codes.md#verify-results). |
+| `message` | text |
+| `status` | payment state; 1 after a good verify |
+| `amount` | the amount paid, in rial. **Compare it with the amount you stored.** |
+| `orderId` | your order id. Compare it too. |
+| `refNumber` | the bank's reference number (integer). Show it on the receipt. |
+| `cardNumber` | the card, masked (`62741****44`) |
+| `paidAt` | when it was paid, ISO date without a time zone (Iran time) |
+| `description` | your description |
+| `multiplexingInfos` | how the money was split, if it was |
+
+```json
+{"paidAt": "2018-03-25T23:43:01.053000", "amount": 1600, "result": 100, "status": 1,
+ "refNumber": 12312, "description": "Hello World!", "cardNumber": "62741****44",
+ "orderId": "2211", "message": "success"}
+```
+
+- `201` (already verified) is still a success, but it comes **without** the payment details.
+  Call inquiry to get them. This happens when your callback and your background job verify the same payment.
+- `202` means the customer did not pay, or the payment failed. Call inquiry to see its `status`.
+- Verify is safe to repeat. Delivering is not, so deliver only once (see [pitfalls.md](pitfalls.md)).
+
+## 5. Inquiry
+
+`POST /v1/inquiry`. Same body as verify (`merchant`, `trackId`). It changes nothing; it only reports.
+
+| field | what it is |
+| :--- | :--- |
+| `result` | 100 ok, 203 unknown `trackId`. See [codes.md](codes.md#inquiry-results). |
+| `message` | text |
+| `status` | the payment state: -1 waiting, 2 paid but not verified, 1 verified, 3 cancelled, … |
+| `amount` | rial |
+| `orderId` | your order id |
+| `refNumber` | bank reference |
+| `cardNumber` | masked card |
+| `createdAt` | when the payment was opened |
+| `paidAt` | when it was paid |
+| `verifiedAt` | when it was verified |
+| `wage` | Zibal's fee, in rial |
+| `description` | your description |
+| `multiplexingInfos` | the split, if any (items may also have `walletID`) |
+| `iban`, `shaparakFee` | not in the spec, but returned: the IBAN (or `-`) and Shaparak's fee in rial |
+
+Empty values come back as `null` or as `"-"`. Treat both as "none".
+
+```json
+{"message": "success", "result": 100, "refNumber": 12312, "status": 1, "amount": 10000,
+ "orderId": "231", "description": "Hello World !", "cardNumber": "62741****44",
+ "createdAt": "2022-07-06T14:17:52.918000", "paidAt": "2022-07-06T14:18:21.742000",
+ "verifiedAt": "2022-07-06T14:18:21.742000", "multiplexingInfos": [], "wage": 0}
+```
+
+## Lazy method
+
+`POST /request/lazy` and `POST /verify`: the same idea with a JSON callback. See [lazy.md](lazy.md).
+
+
+---
+<!-- file: docs/codes.md -->
+
+# Codes
+
+Zibal uses two kinds of numbers:
+
+- **`result`**: did *this call* work? (100 = yes). Every answer has one.
+- **`status`**: what state is *the payment* in? (1 = paid and verified). In verify, inquiry and the callback.
+
+English text here is a translation. The official Persian tables: [official/tables.md](official/tables.md).
+
+## Payment status
+
+| status | meaning | final? |
+| :--- | :--- | :--- |
+| -2 | internal error | yes, failed |
+| -1 | waiting for payment | no |
+| 1 | paid and verified | yes, paid |
+| 2 | paid, **not verified** (call verify now) | no |
+| 3 | cancelled by the customer | yes, failed |
+| 4 | invalid card number | yes, failed |
+| 5 | not enough money in the account | yes, failed |
+| 6 | wrong card password | yes, failed |
+| 7 | too many requests | yes, failed |
+| 8 | too many internet payments today | yes, failed |
+| 9 | internet payment amount over today's limit | yes, failed |
+| 10 | invalid card issuer | yes, failed |
+| 11 | switch error | yes, failed |
+| 12 | card not reachable | yes, failed |
+| 15 | refunded | yes |
+| 16 | being refunded | yes |
+| 18 | reversed | yes, failed |
+| 21 | invalid merchant | yes, failed |
+
+A simple rule: **-1 → wait, 2 → verify, 1 → paid, anything else → failed.** If you get a status
+that is not in this table, keep the order pending and let your background job look again later.
+
+## Request results
+
+For `POST /v1/request` and `POST /request/lazy`.
+
+| result | meaning |
+| :--- | :--- |
+| 100 | success |
+| 102 | `merchant` not found |
+| 103 | `merchant` inactive, or the gateway contract is not signed |
+| 104 | `merchant` invalid |
+| 105 | `amount` must be at least 1,000 rial |
+| 106 | `callbackUrl` invalid: it must start with http or https, and its domain must match the gateway's registered website |
+| 107 | `percentMode` invalid (only 0 and 1) |
+| 108 | one or more beneficiaries in `multiplexingInfos` are invalid |
+| 109 | one or more beneficiaries in `multiplexingInfos` are inactive |
+| 110 | with `feeMode: 0`, no item in `multiplexingInfos` is the `wagePayer` and there is no `self` beneficiary |
+| 111 | `amount` is not the sum of the shares in `multiplexingInfos` |
+| 112 | not enough money in the fee wallet |
+| 113 | `amount` is over the limit (4,000,000,000 rial overall; your gateway may have a lower one) |
+| 114 | national code invalid |
+| 115 | your server's IP is not registered in the Zibal panel |
+| 116 | `feeMode` invalid (whole numbers only) |
+| 117 | `callbackUrl` too long (5,000 characters at most) |
+| 118 | `multiplexingInfos` badly formed (each item needs `bankAccount` or `subMerchantId`) |
+| 140 | `callbackUrl` missing |
+| 141 | the share the fee is taken from (`wagePayer` or `self`) is smaller than the fee |
+
+## Verify results
+
+For `POST /v1/verify`. The Lazy verify (`POST /verify`) uses the same codes, plus -1.
+
+| result | meaning | what you do |
+| :--- | :--- | :--- |
+| -1 | (Lazy only) another request for this payment is being processed | try again shortly |
+| 100 | verified now | check the amount, then deliver |
+| 102 | `merchant` not found | fix your config |
+| 103 | `merchant` inactive | fix your config |
+| 104 | `merchant` invalid | fix your config |
+| 115 | your server's IP is not registered in the Zibal panel | add it in the panel |
+| 201 | already verified | treat as paid; get the details from inquiry |
+| 202 | not paid, or failed | call inquiry for the `status` |
+| 203 | `trackId` invalid | not a payment of this merchant |
+
+## Inquiry results
+
+For `POST /v1/inquiry`.
+
+| result | meaning |
+| :--- | :--- |
+| 100 | report created |
+| 102 | `merchant` not found |
+| 103 | `merchant` inactive |
+| 104 | `merchant` invalid |
+| 203 | `trackId` invalid |
+
+
+---
+<!-- file: docs/pitfalls.md -->
+
+# Pitfalls
+
+These are the things that break real Zibal integrations. Most are easy to miss in the official docs,
+and some do not show up in the sandbox at all.
+
+## 1. The start page needs a Referer
+
+Zibal shows `https://gateway.zibal.ir/start/{trackId}` only to a browser that sends a `Referer` header
+from your gateway's registered website. Without it the customer sees an error instead of the payment page.
+
+**Why.** Shaparak (Iran's payment regulator) requires three addresses to match for every payment:
+
+1. the website your gateway is registered for (in the Zibal panel),
+2. the domain of the `callbackUrl` you send in request,
+3. the `Referer` the browser sends to the start page.
+
+They are compared by **main domain only**: subdomains and paths are ignored, so `api.shop.ir`,
+`pay.shop.ir/x` and `shop.ir` all match. ([Zibal's article](https://help.zibal.ir/article/why-referrer-header-is-required), Persian.)
+
+**Websites** are fine: when a page on your site links or redirects to the start page, the browser sends the Referer.
+
+**Mobile apps and bots are not.** If your app opens the start URL in the system browser, a Custom Tab,
+or a link from a Telegram bot, no Referer is sent.
+
+**The fix that works everywhere:** give the app a link to a small page on **your own domain**, and let
+that page send the browser on to Zibal. The browser then arrives with your domain as the Referer.
+
+```html
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="origin">
+  <title>انتقال به درگاه پرداخت</title>
+  <script>window.location.replace("https://gateway.zibal.ir/start/TRACK_ID");</script>
+</head>
+<body>
+  <p><a href="https://gateway.zibal.ir/start/TRACK_ID">اگر منتقل نشدید، اینجا را بزنید</a></p>
+</body>
+</html>
+```
+
+- Serve it at something like `GET https://api.shop.ir/pay/{orderId}`. Look the order up and put its
+  `trackId` in the page (escape it, or better, check it is all digits).
+- Also send the HTTP header `Referrer-Policy: origin`, so the Referer is `https://api.shop.ir/` and does not
+  leak the path.
+- **An HTTP 302 redirect from your server does not fix it.** A browser keeps the Referer of the
+  original request across redirects, and when an app opened your URL that Referer is empty. It has to be a
+  page that loads and then navigates.
+- If the order is no longer pending, redirect to your result page instead of to Zibal.
+
+Other ways, if you control the web view: Android `WebView.loadUrl(url, mapOf("Referer" to "https://shop.ir/"))`
+or an iOS `URLRequest` with the header set. The official spec also shows `android-app://com.example.yourapp`
+as a Referer example; that does not match a website domain, so test it on your real gateway before you rely on it.
+
+**The sandbox does not check the Referer.** Your flow can pass every sandbox test and still fail in production.
+Test the start page with your real merchant id before launch.
+
+## 2. Register the right domain in the panel
+
+Your gateway's website in the Zibal panel must have the same main domain as your `callbackUrl`
+(else request fails with `result: 106`) and as the page that sends the browser to Zibal.
+If your API is on `api.shop.ir` and your site on `shop.ir`, that is fine. If your API is on a different
+domain than your site, register the API's domain, or host the callback and the forwarding page on the site's domain.
+
+If you restricted the gateway to some server IPs in the panel, every new server IP must be added
+(else `result: 115`).
+
+## 3. Amounts are in rial
+
+Not toman. 50,000 toman = 500,000 rial. The minimum is 1,000 rial (`result: 105`).
+Store the exact rial amount with the order, and compare it with the `amount` verify returns.
+
+## 4. Never trust the callback's query
+
+`success=1&status=1` in the callback URL proves nothing; anyone can type it. Use the `trackId` to find
+your order, call verify, and decide from verify's answer only. Also check that the `amount` and `orderId`
+from verify match your order. If they do not, do not deliver; log it loudly.
+
+## 5. Verify quickly
+
+Zibal returns an unverified payment to the customer's card. The official docs say this happens if you
+do not verify within 20 minutes of the payment. So:
+
+- verify in the callback itself, not later in a queue that may be slow;
+- run a background job every few minutes that calls inquiry for pending orders and verifies any with `status: 2`,
+  because some customers never come back to your callback (they close the tab, or lose the connection).
+
+## 6. 201 means "already verified", and has no details
+
+The second verify of a payment answers `result: 201` with no `amount`. It is still a success.
+Get the details with inquiry. This happens when the callback and your background job race.
+
+## 7. Deliver once
+
+The callback can arrive twice (the customer refreshes), and your background job can verify at the same
+time. Lock the order (for example `SELECT … FOR UPDATE`), check it is still pending, verify, mark it paid
+and deliver, all in one transaction.
+
+## 8. A timeout is not a "no"
+
+If verify times out, you do not know if it worked. Keep the order pending and try again (verify is safe
+to repeat). If request times out, just open a new payment; nothing was paid.
+
+## 9. HTTP 200 does not mean success
+
+Zibal answers HTTP 200 for refusals too. Always check `result`.
+
+## 10. `trackId` is big
+
+It is a 64-bit integer (like `15966442233311`). In JavaScript it fits in a `Number`, but keep it as a
+string in your database or as `bigint`, never as a 32-bit int.
+
+## 11. Times have no time zone
+
+`paidAt`, `createdAt` and `verifiedAt` look like `2022-07-06T14:18:21.742000`, with no zone. They are Iran time.
+Use your own clock for anything important.
+
+
+---
+<!-- file: docs/sandbox.md -->
+
+# Testing with the sandbox
+
+Zibal has a free test account. Use `"merchant": "zibal"` on the real host, `https://gateway.zibal.ir`.
+No sign-up, no money.
+
+- Request, verify and inquiry answer like in production.
+- The start page shows a fake bank page with a **pay** and a **cancel** button.
+- After a button, Zibal sends the browser to your `callbackUrl`, like in production.
+- **It does not check the Referer**, so it cannot tell you whether your start step will work in
+  production. See [pitfalls.md](pitfalls.md#1-the-start-page-needs-a-referer).
+- Your `callbackUrl` can be any domain in the sandbox, even `localhost`. Zibal only redirects the browser
+  there; it does not call it from its servers.
+
+## Try it with curl
+
+```sh
+# 1. open a payment of 10,000 rial
+curl -s https://gateway.zibal.ir/v1/request -H 'Content-Type: application/json' \
+  -d '{"merchant":"zibal","amount":10000,"callbackUrl":"http://localhost:8000/callback","orderId":"test-1"}'
+# → {"trackId": 4123456789, "result": 100, "message": "success"}
+
+# 2. open https://gateway.zibal.ir/start/4123456789 in a browser and press pay
+#    the browser goes to http://localhost:8000/callback?success=1&status=2&trackId=4123456789&orderId=test-1
+
+# 3. verify
+curl -s https://gateway.zibal.ir/v1/verify -H 'Content-Type: application/json' \
+  -d '{"merchant":"zibal","trackId":4123456789}'
+# → {"result": 100, "status": 1, "amount": 10000, "refNumber": ..., ...}
+
+# 4. verify again → {"message": "previously verifed", "result": 201}   (no amount)
+
+# 5. ask at any time
+curl -s https://gateway.zibal.ir/v1/inquiry -H 'Content-Type: application/json' \
+  -d '{"merchant":"zibal","trackId":4123456789}'
+```
+
+If you press **cancel**, the callback gets `success=0&status=3`, and verify answers `result: 202`.
+Verify before paying answers `{"message": "transaction failed", "result": 202}`.
+
+What the sandbox answers that the spec does not say (seen on 2026-12-12):
+
+- In the sandbox, verify gives `refNumber: null` and `cardNumber: null`. Your code must accept empty values.
+- Inquiry before payment shows `"cardNumber": "-"` and `"iban": "-"`: a dash means empty.
+- Inquiry also returns `iban` and `shaparakFee` (rial), which are not in the spec.
+- Before payment, inquiry gives `status: -1` and `paidAt: null`.
+
+## Automated tests
+
+For unit tests, fake Zibal with a small HTTP mock that answers request, verify and inquiry from a
+dictionary of payments. Cover at least:
+
+- paid → verify 100 → delivered once; a second callback → 201 → nothing more delivered;
+- cancelled (status 3) → order failed;
+- verify returns a different `amount` than you stored → not delivered;
+- Zibal does not answer (timeout) → order stays pending, the background job settles it later;
+- the customer never comes back → the background job finds `status: 2` with inquiry, verifies and delivers.
+
+For an end-to-end test against the real sandbox, a script can do what the browser does. The sandbox's start
+page has links of the form `https://gateway.zibal.ir/redirect/<id>` for pay, and the same link with
+`?cancel=1` for cancel. This is how the page looked when this was written, not a documented API, so the test
+may break if Zibal changes the page. Keep such a test opt-in.
+
+
+---
+<!-- file: docs/lazy.md -->
+
+# The Lazy method
+
+A second way to take payments. It is the same four steps, with three differences:
+
+| | normal | Lazy |
+| :--- | :--- | :--- |
+| request | `POST /v1/request` | `POST /request/lazy` (same body) |
+| callback | the **browser** comes back with a `GET` and a query string | Zibal sends a JSON `POST` to your `callbackUrl` |
+| verify | `POST /v1/verify` | `POST /verify` (same body) |
+
+The start page is the same (`GET /start/{trackId}`, with the same Referer rule).
+
+## Lazy request
+
+`POST /request/lazy` takes the same fields as `POST /v1/request` (see [endpoints.md](endpoints.md#1-request-a-payment))
+and answers the same way: `trackId`, `result`, `message`. Its result codes are the request ones in
+[codes.md](codes.md#request-results). The official docs advise against using `allowedCards` with Lazy.
+
+## Lazy callback
+
+Zibal sends a `POST` with a JSON body to your `callbackUrl`:
+
+```json
+{
+  "success": "1",
+  "trackId": "15966442233311",
+  "orderId": "1234",
+  "status": null,
+  "cardNumber": "62741****44",
+  "hashedCardNumber": "432DA439OSD345"
+}
+```
+
+| field | what it is |
+| :--- | :--- |
+| `success` | `"1"` if paid, else `"0"` |
+| `trackId` | the payment (a string here) |
+| `orderId` | your order id |
+| `status` | always `null`: in Lazy you decide the order's state yourself |
+| `cardNumber` | the card, masked |
+| `hashedCardNumber` | the card, hashed (useful to recognize the same card again) |
+
+The same rule applies: trust nothing in it, find the order by `trackId`, and verify.
+
+## Lazy verify
+
+`POST /verify` with `merchant` and `trackId`. The answer looks like the normal verify. One more result code:
+`-1` means another request for this payment is being processed; try again shortly.
+
+## The 20-minute rule
+
+The official docs say this in the Lazy section: if you verify on your side and do not verify within
+20 minutes of the payment, the money goes back to the customer's card. Treat it as true for both methods.
+
+
+---
+<!-- file: docs/official/intro.md -->
+
+# Zibal IPG API (درگاه پرداخت زیبال)
+
+## مقدمه
+
+به راهنمای سرویس درگاه پرداخت اینترنتی (IPG) زیبال خوش آمدید. این مستندات جهت راهنمایی برای استفاده شما از سرویس‌های زیبال جمع‌آوری شده‌اند.
+
+لطفا قبل از پیاده‌سازی به نکات زیر توجه نمایید:
+
+- APIهای زیبال RESTful می‌باشند و درخواست‌ها و پاسخ‌ها به صورت JSON رد و بدل می‌شوند.
+- زیبال تنها به درخواست‌هایی که تحت دامنه https ارسال می‌شوند پاسخ خواهد داد.
+- یک حساب کاربری جهت تست تمام قابلیت‌ها و سرویس‌ها تهیه شده‌است. با قراردادن `merchant: zibal` می‌توانید از این حساب استفاده کنید.
+
+## مراحل راه‌اندازی
+
+استفاده و راه‌اندازی سرویس درگاه پرداخت اینترنتی زیبال پیچیده نیست. تنها کافیست چهار مرحله زیر را به‌درستی پیاده کنید!
+
+### ۱. درخواست پرداخت - Request
+برای راه‌اندازی درگاه شما، زیبال نیاز به اطلاعات سفارش شما دارد که ارسال آن‌ها از طریق این سرویس ممکن می‌باشد.
+در جواب این درخواست `trackId` را به‌عنوان شناسه پیگیری پرداخت دریافت خواهید کرد.
+
+### ۲. شروع پرداخت - Start
+با ارسال `trackId` به این سرویس، صفحه‌ی پرداخت برای شما نمایان می‌شود و شما آماده‌ی پرداخت هستید.
+
+### ۳. تایید پرداخت - Verify
+زیبال وضعیت پرداخت هر سفارش را به آدرس `callbackUrl` ای که برای آن سفارش ثبت کرده‌اید ارسال می‌کند.
+پس از آن نیاز است که شما متد تایید تراکنش را فراخوانی کنید.
+تایید موفقیت‌آمیز بودن پرداخت از طریق این سرویس میسر است.
+
+### ۴. استعلام پرداخت - Inquiry
+در صورتی که در هر کدام از مراحل پرداخت نیاز به دریافت اطلاعات و وضعیت تراکنش وجود داشته باشد، با فراخوانی این سرویس، وضعیت کامل تراکنش موردنظر را دریافت خواهید کرد.
+
+با طی شدن مسیر ذکر شده روند پرداخت یک سفارش پایان می‌یابد. مبلغ واریزی از طریق درگاه پرداخت اینترنتی به حساب(های) تعیین‌شده یا کیف‌پول زیبال شما واریز می‌گردد.
+
+## اعتبارسنجی
+
+زیبال از پارامتر `merchant` جهت اعتبارسنجی درگاه‌های موجود استفاده می‌کند.
+این پارامتر پس از ایجاد هر درگاه جدید در پنل کاربری زیبال قابل مشاهده است.
+
+این امکان وجود دارد که درگاه خود را به IP (های) مشخصی محدود کنید.
+
+**حساب تستی**
+
+پیش از راه‌اندازی و فعال‌سازی درگاه شما می‌توانید با قراردادن `merchant: zibal` تمام امکانات و سرویس‌ها را تست کنید.
+
+Server: `https://gateway.zibal.ir`
+
+
+---
+<!-- file: docs/official/request.md -->
+
+# درخواست پرداخت
+
+از این سرویس جهت ارسال اطلاعات سفارش و ثبت آن در سیستم زیبال استفاده کنید.
+
+## درخواست پرداخت
+
+`POST https://gateway.zibal.ir/v1/request`
+
+از این سرویس جهت ارسال اطلاعات سفارش و ثبت آن در سیستم زیبال استفاده کنید. در جواب این سرویس `trackId` را به‌عنوان شناسه پیگیری پرداخت دریافت خواهید کرد.
+
+### بدنه درخواست (request body, application/json)
+
+| field | type | required | description |
+| :--- | :--- | :--- | :--- |
+| `merchant` | string | yes | ضروری جهت احراز هویت. برای تست از `zibal` استفاده کنید. |
+| `amount` | integer (int64) | yes | مبلغ کل سفارش (به ریال) |
+| `callbackUrl` | string | yes | آدرسی از سایت پذیرنده که زیبال اطلاعات پرداخت را به آن ارسال خواهد کرد. دامنه این آدرس باید با وب‌سایت ثبت‌شده برای درگاه مرتبط باشد. حداکثر طول این آدرس 5,000 کاراکتر است. |
+| `description` | string |  | توضیحات مربوط به سفارش (در گزارش‌های مختلف نشان‌داده خواهند شد) |
+| `orderId` | string |  | شناسه سفارش منحصربه‌فرد شما (اختیاری - در گزارش‌ها استفاده می‌شوند) |
+| `mobile` | string |  | با فرستادن شماره موبایل کاربران خود، شماره کارت‌های ثبت‌شده مشتریان در درگاه پرداخت جهت انتخاب ظاهر می‌شوند. |
+| `allowedCards` | array of string |  | چنانچه تمایل دارید کاربر فقط از شماره کارت‌های مشخصی بتواند پرداخت کند لیست کارت (های) 16 رقمی را ارسال کنید. |
+| `nationalCode` | string |  | کد ملی (nationalCode) اختیاری و ۱۰ رقمی است. در صورت ارسال این فیلد، کد ملی صاحب کارت با کد ملی وارد شده تطبیق داده می‌شود و در صورت عدم تطابق، از انجام تراکنش جلوگیری خواهد شد. |
+| `checkMobileWithCard` | boolean |  | تطبیق شماره کارت و موبایل ارسال شده |
+| `percentMode` | integer |  | در صورتی که نحوه تسهیم مبلغ شما به‌صورت درصدی می‌باشد، این مقدار را 1 ارسال کنید. (پیش‌فرض: 0) |
+| `feeMode` | integer |  | `0`: کسر از تراکنش `1`: کسر کارمزد از کیف پول متصل به درگاه (در پرداختیاری پشتیبانی نمی‌شود) |
+| `multiplexingInfos` | array of object |  | لیستی از آیتم‌های تسهیم |
+| `multiplexingInfos[].bankAccount` | string |  | شماره شبای ذی‌نفع |
+| `multiplexingInfos[].subMerchantId` | string |  | شناسه ذی‌نفع |
+| `multiplexingInfos[].amount` | integer (int64) |  | مبلغ یا درصد |
+| `multiplexingInfos[].wagePayer` | boolean |  | کارمزد از این آیتم گرفته شود؟ فقط در صورتی‌که `feeMode: 0` موثر است. اگر مشخص نشود، کارمزد از ذی‌نفع اصلی با `subMerchantId: self` کسر می‌گردد. |
+
+**نمونه درخواست پرداخت (عادی)**
+
+```json
+{
+  "merchant": "zibal",
+  "amount": 160000,
+  "callbackUrl": "https://yourapiurl.com/callback.php",
+  "description": "Hello World!",
+  "orderId": "ZBL-7799",
+  "mobile": "09123456789"
+}
+```
+
+**نمونه درخواست پرداخت (پیشرفته - تسهیم)**
+
+```json
+{
+  "merchant": "zibal",
+  "amount": 3000,
+  "callbackUrl": "https://zibal.ir/callback",
+  "mobile": "09123456789",
+  "description": "Hello World !",
+  "orderId": "231",
+  "feeMode": 0,
+  "multiplexingInfos": [
+    {
+      "amount": 2000,
+      "bankAccount": "IR540560004120002717448001"
+    },
+    {
+      "amount": 1000,
+      "subMerchantId": "x48mBx",
+      "wagePayer": true
+    }
+  ]
+}
+```
+
+### پاسخ (response 200, application/json)
+
+درخواست با موفقیت انجام شد
+
+| field | type | required | description |
+| :--- | :--- | :--- | :--- |
+| `trackId` | integer (int64) |  | شناسه منحصربه‌فرد هر جلسه پرداخت درگاه پرداخت اینترنتی زیبال که استعلام وضعیت پرداخت و درخواست‌های گزارش‌گیری با استفاده از این شناسه امکان‌پذیر است. |
+| `result` | integer |  | نتیجه درخواست (به بخش جداول جدول کدهای نتیجه درخواست پرداخت مراجعه کنید) |
+| `message` | string |  | پیغام حاوی نتیجه درخواست |
+
+**نمونه پاسخ زیبال**
+
+```json
+{
+  "trackId": 15966442233311,
+  "result": 100,
+  "message": "success"
+}
+```
+
+
+---
+<!-- file: docs/official/start.md -->
+
+# شروع به پرداخت
+
+از این سرویس جهت نمایان شدن صفحه‌ی پرداخت و شروع به پرداخت استفاده کنید.
+
+## شروع به پرداخت
+
+`GET https://gateway.zibal.ir/start/{trackId}`
+
+شما می‌بایست trackId تراکنش (که در قسمت قبل دریافت کرده‌اید) را در url روبرو قرار داده و سپس کاربر را به آن هدایت کنید، پس از باز شدن این آدرس در مرورگر، به درگاه پرداخت زیبال منتقل خواهید شد.
+
+**نکته مهم: ارسال Referer الزامی است.**
+
+درخواست شروع پرداخت باید همراه با هدر `Referer` ارسال شود و دامنه آن با وب‌سایت ثبت‌شده درگاه شما مطابقت داشته باشد؛ در غیر این صورت کاربر به درگاه پرداخت منتقل نخواهد شد.
+
+> توجه: نام این هدر طبق استاندارد HTTP همان `Referer` (با یک r) است و نباید `Referrer` نوشته شود؛ این غلط املایی از ابتدا در استاندارد HTTP ثبت شده و به همین شکل باقی مانده است.
+
+- **وب‌سایت‌ها:** اگر کاربر را از داخل سایت خود به این آدرس هدایت کنید، مرورگر به‌صورت خودکار هدر `Referer` را ارسال می‌کند و نیازی به اقدام اضافه نیست.
+- **اپلیکیشن‌های موبایل و بات‌ها:** در این حالت هدر `Referer` به‌صورت خودکار ارسال نمی‌شود و باید آن را به‌صورت دستی تنظیم کنید. برای آشنایی با نحوه صحیح تنظیم آن، [**راهنمای تنظیم Referer**](https://help.zibal.ir/article/why-referrer-header-is-required) را مطالعه کنید.
+
+«نمونه درخواست از طریق مرورگر» و «نمونه درخواست از طریق اپلیکیشن موبایل» را می‌توانید از منوی پایین باکس نمونه درخواست روبرو انتخاب و مشاهده کنید.
+
+### پارامترها (parameters)
+
+| name | in | required | description |
+| :--- | :--- | :--- | :--- |
+| `trackId` | path | yes | شناسه پیگیری پرداخت دریافت شده از مرحله Request |
+| `Referer` | header | yes | الزامی. در وب‌سایت‌ها توسط مرورگر به‌صورت خودکار ارسال می‌شود؛ در اپلیکیشن‌های موبایل و بات‌ها باید به‌صورت دستی تنظیم شود (مطابق **راهنمای تنظیم Referer**). دامنه آن باید با وب‌سایت ثبت‌شده درگاه مطابقت داشته باشد. |
+| | | | نمونه درخواست از طریق مرورگر: `https://yourwebsite.com` |
+| | | | نمونه درخواست از طریق اپلیکیشن موبایل: `android-app://com.example.yourapp` |
+
+این درخواست بدنه (Body) ندارد؛ نمونه‌های بالا صرفا نحوه ارسال هدر Referer را در دو حالت مرورگر و اپلیکیشن موبایل نشان می‌دهند.
+
+
+---
+<!-- file: docs/official/callback.md -->
+
+# Callback
+
+زیبال اطلاعات پرداخت یک سفارش را در زمان تغییر وضعیت به `callbackUrl` ثبت‌شده برای آن سفارش ارسال می‌کند.
+
+این اطلاعات به صورت Query String و از طریق متد `GET` برای `callbackUrl` ارسال می‌شوند.
+
+**برای پایان دادن به جلسه پرداخت یک سفارش در صورت موفقیت‌آمیز بودن پرداخت، حتما از طریق سرویس تایید پرداخت اقدام به تایید اطلاعات دریافتی نمایید.**
+
+### بدنه Callback
+
+| پارامتر | توضیحات |
+| :--- | :--- |
+| success | در صورت موفقیت‌آمیز بودن تراکنش 1، در غیر این‌صورت 0 می‌باشد. |
+| trackId | شناسه پیگیری جلسه‌ی پرداخت |
+| orderId | شناسه سفارش ارسال شده در هنگام درخواست پرداخت (در صورت ارسال) |
+| status | وضعیت پرداخت (از طریق بخش جداول، جدول وضعیت‌ها می‌توانید مقادیر status را مشاهده نمایید) |
+
+#### مثال
+
+`https://yourcallbackurl.com/callback?trackId=9900&success=1&status=2&orderId=1`
+
+
+---
+<!-- file: docs/official/verify.md -->
+
+# تایید پرداخت
+
+از این سرویس جهت تایید موفقیت‌آمیز بودن پرداخت و پایان دادن به یک جلسه‌ی پرداخت استفاده نمایید.
+
+## تایید پرداخت
+
+`POST https://gateway.zibal.ir/v1/verify`
+
+از این سرویس جهت تایید موفقیت‌آمیز بودن پرداخت و پایان دادن به یک جلسه‌ی پرداخت استفاده نمایید.
+
+**تایید پرداخت**
+همان‌طور که قبلا اشاره شد زیبال با ارسال اطلاعات پرداخت به `callbackUrl` ثبت‌شده، شما را از وضعیت یک پرداخت مطلع می‌سازد. این سرویس جهت اطمینان زیبال از دریافت این اطلاعات توسط شما و خاتمه‌دادن پروسه پرداخت سفارش تعبیه شده‌است.
+
+### بدنه درخواست (request body, application/json)
+
+| field | type | required | description |
+| :--- | :--- | :--- | :--- |
+| `merchant` | string | yes | ضروری جهت احراز هویت. برای تست از `zibal` استفاده کنید. |
+| `trackId` | integer (int64) | yes | شناسه‌ی جلسه‌ی پرداختی که قصد تایید آن را دارید. |
+
+**نمونه درخواست تایید پرداخت**
+
+```json
+{
+  "merchant": "zibal",
+  "trackId": 15966442233311
+}
+```
+
+### پاسخ (response 200, application/json)
+
+درخواست با موفقیت انجام شد
+
+| field | type | required | description |
+| :--- | :--- | :--- | :--- |
+| `paidAt` | string (date-time) |  | تاریخ پرداخت سفارش - به فرمت ISODate (در صورت موفقیت‌آمیز بودن پرداخت) |
+| `cardNumber` | string |  | شماره کارت پرداخت‌کننده (Mask شده) |
+| `status` | integer |  | وضعیت پرداخت (به بخش جداول، جدول وضعیت‌ها مراجعه کنید) |
+| `amount` | integer (int64) |  | مبلغ سفارش (به ریال) |
+| `refNumber` | integer |  | شناسه مرجع تراکنش (در صورت موفقیت‌آمیز بودن پرداخت) |
+| `description` | string |  | توضیحات تراکنش (در صورت موفقیت‌آمیز بودن پرداخت) |
+| `orderId` | string |  | شناسه سفارش (در صورت موفقیت‌آمیز بودن پرداخت) |
+| `result` | integer |  | نتیجه درخواست (به بخش جداول، جدول کدهای نتیجه تایید پرداخت مراجعه کنید) |
+| `message` | string |  | پیغام حاوی نتیجه درخواست |
+| `multiplexingInfos` | array |  | اطلاعات تسهیم تراکنش (در صورت تسهیم‌دار بودن) |
+
+**نمونه پاسخ تایید پرداخت (عادی)**
+
+```json
+{
+  "paidAt": "2018-03-25T23:43:01.053000",
+  "amount": 1600,
+  "result": 100,
+  "status": 1,
+  "refNumber": 12312,
+  "description": "Hello World!",
+  "cardNumber": "62741****44",
+  "orderId": "2211",
+  "message": "success"
+}
+```
+
+**نمونه پاسخ تایید پرداخت (پیشرفته - تسهیم)**
+
+```json
+{
+  "paidAt": "2018-03-25T23:43:01.053000",
+  "amount": 1600,
+  "result": 100,
+  "status": 1,
+  "refNumber": 12312,
+  "cardNumber": "62741****44",
+  "description": "Hello World!",
+  "orderId": "2211",
+  "multiplexingInfos": [
+    {
+      "amount": 900,
+      "bankAccount": "IR540560004120002717448001"
+    },
+    {
+      "amount": 700,
+      "bankAccount": "IR132000300120002722448001"
+    }
+  ],
+  "message": "success"
+}
+```
+
+
+---
+<!-- file: docs/official/inquiry.md -->
+
+# استعلام پرداخت
+
+از این سرویس جهت استعلام پرداخت و دریافت گزارش یک جلسه‌ی پرداخت استفاده نمایید.
+
+## استعلام پرداخت
+
+`POST https://gateway.zibal.ir/v1/inquiry`
+
+از این سرویس جهت استعلام پرداخت و دریافت گزارش یک جلسه‌ی پرداخت استفاده نمایید.
+
+### بدنه درخواست (request body, application/json)
+
+| field | type | required | description |
+| :--- | :--- | :--- | :--- |
+| `merchant` | string | yes | ضروری جهت احراز هویت. برای تست از `zibal` استفاده کنید. |
+| `trackId` | integer (int64) | yes | شناسه‌ی جلسه‌ی پرداختی که قصد دریافت گزارش آن را دارید. |
+
+**نمونه درخواست استعلام پرداخت**
+
+```json
+{
+  "merchant": "zibal",
+  "trackId": 15966442233311
+}
+```
+
+### پاسخ (response 200, application/json)
+
+درخواست با موفقیت انجام شد
+
+| field | type | required | description |
+| :--- | :--- | :--- | :--- |
+| `createdAt` | string (date-time) |  | تاریخ ایجاد سفارش - به فرمت ISODate (در صورت موفقیت‌آمیز بودن پرداخت) |
+| `paidAt` | string (date-time) |  | تاریخ پرداخت سفارش - به فرمت ISODate (در صورت موفقیت‌آمیز بودن پرداخت) |
+| `verifiedAt` | string (date-time) |  | تاریخ تایید سفارش - به فرمت ISODate (در صورت موفقیت‌آمیز بودن پرداخت) |
+| `cardNumber` | string |  | شماره کارت پرداخت‌کننده (Mask شده) |
+| `status` | integer |  | وضعیت پرداخت (به بخش جداول، جدول وضعیت‌ها مراجعه کنید) |
+| `amount` | integer (int64) |  | مبلغ سفارش (به ریال) |
+| `refNumber` | integer |  | شناسه مرجع تراکنش (در صورت موفقیت‌آمیز بودن پرداخت) |
+| `description` | string |  | توضیحات تراکنش |
+| `orderId` | string |  | شناسه سفارش |
+| `wage` | integer |  | مبلغ کارمزد تراکنش (به ریال) |
+| `result` | integer |  | نتیجه درخواست (به بخش جداول، جدول کدهای نتیجه استعلام پرداخت مراجعه کنید) |
+| `message` | string |  | پیغام حاوی نتیجه درخواست |
+| `multiplexingInfos` | array |  | اطلاعات تسهیم تراکنش (در صورت تسهیم‌دار بودن) |
+
+**نمونه پاسخ استعلام پرداخت (عادی)**
+
+```json
+{
+  "message": "success",
+  "result": 100,
+  "refNumber": 12312,
+  "paidAt": "2022-07-06T14:18:21.742000",
+  "verifiedAt": "2022-07-06T14:18:21.742000",
+  "status": 1,
+  "amount": 10000,
+  "orderId": "231",
+  "description": "Hello World !",
+  "cardNumber": "62741****44",
+  "multiplexingInfos": [],
+  "wage": 0,
+  "createdAt": "2022-07-06T14:17:52.918000"
+}
+```
+
+**نمونه پاسخ استعلام پرداخت (پیشرفته - تسهیم)**
+
+```json
+{
+  "message": "success",
+  "result": 100,
+  "refNumber": 12312,
+  "paidAt": "2022-07-06T14:18:21.742000",
+  "verifiedAt": "2022-07-06T14:18:21.742000",
+  "status": 1,
+  "amount": 10000,
+  "orderId": "231",
+  "description": "Hello World !",
+  "cardNumber": "62741****44",
+  "multiplexingInfos": [
+    {
+      "bankAccount": "IR123412341234123412341234",
+      "amount": 10000,
+      "walletID": null
+    }
+  ],
+  "wage": 0,
+  "createdAt": "2022-07-06T14:17:52.918000"
+}
+```
+
+
+---
+<!-- file: docs/official/lazy.md -->
+
+# متد Lazy
+
+در صورت استفاده از متد وریفای سمت پذیرنده، در صورتی که پس از ۲۰ دقیقه پس از پرداخت تراکنش در درگاه پرداخت، تاییدیه پرداخت ارسال نشود، مبلغ تراکنش به شماره کارت پرداختی بازگشت داده می‌شود. دیگر تفاوت این روش با روش عادی در پارامتر‌های ارسالی و دریافتی می‌باشد.
+
+## درخواست پرداخت Lazy
+
+`POST https://gateway.zibal.ir/request/lazy`
+
+از این سرویس جهت ارسال اطلاعات سفارش و ثبت آن در سیستم زیبال استفاده کنید. در صورت استفاده از متد وریفای سمت پذیرنده، در صورتی که پس از ۲۰ دقیقه پس از پرداخت تراکنش در درگاه پرداخت، تاییدیه پرداخت ارسال نشود، مبلغ تراکنش به شماره کارت پرداختی بازگشت داده می‌شود.
+
+### بدنه درخواست (request body, application/json)
+
+| field | type | required | description |
+| :--- | :--- | :--- | :--- |
+| `merchant` | string | yes | ضروری جهت احراز هویت. برای تست از `zibal` استفاده کنید. |
+| `amount` | integer (int64) | yes | مبلغ کل سفارش (به ریال) |
+| `callbackUrl` | string | yes | آدرسی از سایت پذیرنده که زیبال اطلاعات پرداخت را به آن ارسال خواهد کرد. دامنه این آدرس باید با وب‌سایت ثبت‌شده برای درگاه مرتبط باشد. حداکثر طول این آدرس 5,000 کاراکتر است. |
+| `description` | string |  | توضیحات مربوط به سفارش (در گزارش‌های مختلف نشان‌داده خواهند شد) |
+| `orderId` | string |  | شناسه سفارش منحصربه‌فرد شما (اختیاری - در گزارش‌ها استفاده می‌شوند) |
+| `mobile` | string |  | با فرستادن شماره موبایل کاربران خود، شماره کارت‌های ثبت‌شده مشتریان در درگاه پرداخت جهت انتخاب ظاهر می‌شوند. |
+| `allowedCards` | array of string |  | استفاده همزمان از lazy و ارسال پارامتر allowedCards پیشنهاد نمی‌شود. |
+| `nationalCode` | string |  | کد ملی (nationalCode) اختیاری و ۱۰ رقمی است. در صورت ارسال این فیلد، کد ملی صاحب کارت با کد ملی وارد شده تطبیق داده می‌شود و در صورت عدم تطابق، از انجام تراکنش جلوگیری خواهد شد. |
+| `checkMobileWithCard` | boolean |  | تطبیق شماره کارت و موبایل ارسال شده |
+| `percentMode` | integer |  | در صورتی که نحوه تسهیم مبلغ شما به‌صورت درصدی می‌باشد، این مقدار را 1 ارسال کنید. (پیش‌فرض: 0) |
+| `feeMode` | integer |  | `0`: کسر از تراکنش `1`: کسر کارمزد از کیف پول متصل به درگاه (در پرداختیاری پشتیبانی نمی‌شود) |
+| `multiplexingInfos` | array of object |  | لیستی از آیتم‌های تسهیم |
+| `multiplexingInfos[].bankAccount` | string |  | شماره شبای ذی‌نفع |
+| `multiplexingInfos[].subMerchantId` | string |  | شناسه ذی‌نفع |
+| `multiplexingInfos[].amount` | integer (int64) |  | مبلغ یا درصد |
+| `multiplexingInfos[].wagePayer` | boolean |  | کارمزد از این آیتم گرفته شود؟ فقط در صورتی‌که `feeMode: 0` موثر است. اگر مشخص نشود، کارمزد از ذی‌نفع اصلی با `subMerchantId: self` کسر می‌گردد. |
+
+**نمونه درخواست پرداخت Lazy (عادی)**
+
+```json
+{
+  "merchant": "zibal",
+  "amount": 160000,
+  "callbackUrl": "https://yourapiurl.com/callback.php",
+  "description": "Hello World!",
+  "orderId": "ZBL-7799",
+  "mobile": "09123456789"
+}
+```
+
+**نمونه درخواست پرداخت Lazy (پیشرفته - تسهیم)**
+
+```json
+{
+  "merchant": "zibal",
+  "amount": 3000,
+  "callbackUrl": "https://zibal.ir/callback",
+  "mobile": "09123456789",
+  "description": "Hello World !",
+  "orderId": "231",
+  "feeMode": 0,
+  "multiplexingInfos": [
+    {
+      "amount": 2000,
+      "bankAccount": "IR540560004120002717448001"
+    },
+    {
+      "amount": 1000,
+      "subMerchantId": "x48mBx",
+      "wagePayer": true
+    }
+  ]
+}
+```
+
+### پاسخ (response 200, application/json)
+
+درخواست با موفقیت انجام شد
+
+| field | type | required | description |
+| :--- | :--- | :--- | :--- |
+| `trackId` | integer (int64) |  | شناسه منحصربه‌فرد هر جلسه پرداخت درگاه پرداخت اینترنتی زیبال که استعلام وضعیت پرداخت و درخواست‌های گزارش‌گیری با استفاده از این شناسه امکان‌پذیر است. |
+| `result` | integer |  | نتیجه درخواست (به بخش جداول، جدول کدهای نتیجه درخواست پرداخت Lazy مراجعه کنید) |
+| `message` | string |  | پیغام حاوی نتیجه درخواست |
+
+**نمونه پاسخ زیبال**
+
+```json
+{
+  "trackId": 15966442233311,
+  "result": 100,
+  "message": "success"
+}
+```
+
+## تایید پرداخت Lazy
+
+`POST https://gateway.zibal.ir/verify`
+
+از این سرویس جهت تایید موفقیت‌آمیز بودن پرداخت در روش Lazy استفاده نمایید.
+
+**تایید پرداخت**
+همان‌طور که قبلا اشاره شد زیبال با ارسال اطلاعات پرداخت به `callbackUrl` ثبت‌شده، شما را از وضعیت یک پرداخت مطلع می‌سازد. این سرویس جهت اطمینان زیبال از دریافت این اطلاعات توسط شما و خاتمه‌دادن پروسه پرداخت سفارش تعبیه شده‌است.
+
+### بدنه درخواست (request body, application/json)
+
+| field | type | required | description |
+| :--- | :--- | :--- | :--- |
+| `merchant` | string | yes | ضروری جهت احراز هویت. برای تست از `zibal` استفاده کنید. |
+| `trackId` | integer (int64) | yes | شناسه‌ی جلسه‌ی پرداختی که قصد تایید آن را دارید. |
+
+**نمونه درخواست تایید پرداخت Lazy**
+
+```json
+{
+  "merchant": "zibal",
+  "trackId": 15966442233311
+}
+```
+
+### پاسخ (response 200, application/json)
+
+درخواست با موفقیت انجام شد
+
+| field | type | required | description |
+| :--- | :--- | :--- | :--- |
+| `paidAt` | string (date-time) |  | تاریخ پرداخت سفارش - به فرمت ISODate (در صورت موفقیت‌آمیز بودن پرداخت) |
+| `cardNumber` | string |  | شماره کارت پرداخت‌کننده (Mask شده) |
+| `status` | integer |  | وضعیت پرداخت (به بخش جداول، جدول وضعیت‌ها مراجعه کنید) |
+| `amount` | integer (int64) |  | مبلغ سفارش (به ریال) |
+| `refNumber` | integer |  | شناسه مرجع تراکنش (در صورت موفقیت‌آمیز بودن پرداخت) |
+| `description` | string |  | توضیحات تراکنش (در صورت موفقیت‌آمیز بودن پرداخت) |
+| `orderId` | string |  | شناسه سفارش (در صورت موفقیت‌آمیز بودن پرداخت) |
+| `result` | integer |  | نتیجه درخواست (به بخش جداول، جدول کدهای نتیجه تایید پرداخت Lazy مراجعه کنید) |
+| `message` | string |  | پیغام حاوی نتیجه درخواست |
+| `multiplexingInfos` | array |  | اطلاعات تسهیم تراکنش (در صورت تسهیم‌دار بودن) |
+
+**نمونه پاسخ تایید پرداخت Lazy (عادی)**
+
+```json
+{
+  "paidAt": "2018-03-25T23:43:01.053000",
+  "amount": 1600,
+  "result": 100,
+  "status": 1,
+  "refNumber": 12312,
+  "description": "Hello World!",
+  "cardNumber": "62741****44",
+  "orderId": "2211",
+  "message": "success"
+}
+```
+
+**نمونه پاسخ تایید پرداخت Lazy (پیشرفته - تسهیم)**
+
+```json
+{
+  "paidAt": "2018-03-25T23:43:01.053000",
+  "amount": 1600,
+  "result": 100,
+  "status": 1,
+  "refNumber": 12312,
+  "cardNumber": "62741****44",
+  "description": "Hello World!",
+  "orderId": "2211",
+  "multiplexingInfos": [
+    {
+      "amount": 900,
+      "bankAccount": "IR540560004120002717448001"
+    },
+    {
+      "amount": 700,
+      "bankAccount": "IR132000300120002722448001"
+    }
+  ],
+  "message": "success"
+}
+```
+
+
+---
+<!-- file: docs/official/lazy-callback.md -->
+
+# Callback - Lazy
+
+زیبال اطلاعات پرداخت یک سفارش را در زمان تغییر وضعیت به `callbackUrl` ثبت‌شده برای آن سفارش ارسال می‌کند.
+
+در روش lazy این اطلاعات به صورت JSON و از طریق متد `POST` برای `callbackUrl` ارسال می‌شوند.
+
+**برای پایان دادن به جلسه پرداخت یک سفارش در صورت موفقیت‌آمیز بودن پرداخت، حتما از طریق سرویس تایید پرداخت اقدام به تایید اطلاعات دریافتی نمایید.**
+
+### بدنه Callback
+
+| پارامتر | توضیحات |
+| :--- | :--- |
+| success | در صورت موفقیت‌آمیز بودن تراکنش 1، در غیر این‌صورت 0 می‌باشد. |
+| trackId | شناسه پیگیری جلسه‌ی پرداخت |
+| orderId | شناسه سفارش ارسال شده در هنگام درخواست پرداخت (در صورت ارسال) |
+| status | تعیین وضعیت سفارش به عهده پذیرنده بوده و سفارش تا زمان تایید دارای وضعیت نیست. |
+| cardNumber | شماره کارت پرداخت‌کننده (Mask شده) |
+| hashedCardNumber | شماره کارت پرداخت‌کننده (Hash شده) |
+
+#### نمونه JSON ارسالی زیبال
+
+```json
+{
+  "success": "1",
+  "trackId": "15966442233311",
+  "orderId": "1234",
+  "status": null,
+  "cardNumber": "62741****44",
+  "hashedCardNumber": "432DA439OSD345"
+}  
+```
+
+
+---
+<!-- file: docs/official/tables.md -->
+
+# جداول
+
+### جدول وضعیت‌ها
+| وضعیت | توضیحات |
+| :--- | :--- |
+| -1 | در انتظار پرداخت |
+| -2 | خطای داخلی |
+| 1 | پرداخت شده - تاییدشده |
+| 2 | پرداخت شده - تاییدنشده |
+| 3 | لغوشده توسط کاربر |
+| 4 | شماره کارت نامعتبر می‌باشد. |
+| 5 | موجودی حساب کافی نمی‌باشد. |
+| 6 | رمز واردشده اشتباه می‌باشد. |
+| 7 | تعداد درخواست‌ها بیش از حد مجاز می‌باشد. |
+| 8 | تعداد پرداخت اینترنتی روزانه بیش از حد مجاز می‌باشد. |
+| 9 | مبلغ پرداخت اینترنتی روزانه بیش از حد مجاز می‌باشد. |
+| 10 | صادرکننده‌ی کارت نامعتبر می‌باشد. |
+| 11 | خطای سوییچ |
+| 12 | کارت قابل دسترسی نمی‌باشد. |
+| 15 | تراکنش استرداد شده  |
+| 16 | تراکنش در حال استرداد |
+| 18 | تراکنش ریورس شده |
+| 21 | پذیرنده نامعتبر است |
+
+### جدول کدهای نتیجه درخواست پرداخت
+| کد | توضیحات |
+| :--- | :--- |
+| 100 | با موفقیت انجام شد. |
+| 102 | `merchant`یافت نشد. |
+| 103 | `merchant`غیرفعال / عدم امضا قرارداد درگاه مربوطه |
+| 104 | `merchant`نامعتبر |
+| 105 | `amount` باید حداقل 1,000 ریال باشد. |
+| 106 | `callbackUrl`نامعتبر می‌باشد. (باید با http یا https شروع شود و دامنه آن با وب‌سایت ثبت‌شده برای درگاه مرتبط باشد) |
+| 107 | `percentMode`نامعتبر می‌باشد. (تنها 0 و 1 قابل قبول هستند) |
+| 108 | یک یا چند ذی‌نفع در `multiplexingInfos` نامعتبر می‌باشند. |
+| 109 | یک یا چند ذی‌نفع در `multiplexingInfos` غیرفعال می‌باشند. |
+| 110 | در حالت `feeMode: 0`، هیچ آیتمی در `multiplexingInfos` به‌عنوان `wagePayer` مشخص نشده و ذی‌نفع `self` هم در آن وجود ندارد. |
+| 111 | `amount` با مجموع سهم‌ها در `multiplexingInfos` برابر نمی‌باشد. |
+| 112 | موجودی کیف پول کارمزد جهت کسر کارمزد کافی نیست. |
+| 113 | `amount` مبلغ تراکنش از سقف مجاز بیشتر است. (سقف کلی 4,000,000,000 ریال است و ممکن است برای درگاه شما سقف کمتری تعیین شده باشد) |
+| 114 | کد ملی ارسالی نامعتبر است. |
+| 115 |  ip شما در پنل کاربری ثبت نشده است. |
+| 116 | `feeMode` نامعتبر می‌باشد. (تنها عدد صحیح قابل قبول است) |
+| 117 | طول `callbackUrl` بیش از حد مجاز است. (حداکثر 5,000 کاراکتر) |
+| 118 | ساختار `multiplexingInfos` نامعتبر است. (هر آیتم باید یکی از فیلدهای `bankAccount` یا `subMerchantId` را داشته باشد) |
+| 140 | `callbackUrl` ارسال نشده است. |
+| 141 | سهم ذی‌نفعی که کارمزد از آن کسر می‌شود (`wagePayer` یا `self`) از مبلغ کارمزد کمتر است. |
+
+### جدول کدهای نتیجه تایید پرداخت
+| کد | توضیحات |
+| :--- | :--- |
+| 100 | با موفقیت تایید شد. |
+| 102 | `merchant` یافت نشد. |
+| 103 | `merchant` غیرفعال |
+| 104 | `merchant` نامعتبر |
+| 115 | ip شما در پنل کاربری ثبت نشده است. |
+| 201 | قبلا تایید شده |
+| 202 | سفارش پرداخت نشده یا ناموفق بوده است. ( جهت اطلاعات بیشتر جدول وضعیت‌ها را مطالعه کنید) |
+| 203 | `trackId` نامعتبر می‌باشد. |
+
+### جدول کدهای نتیجه استعلام پرداخت
+| کد | توضیحات |
+| :--- | :--- |
+| 100 | با موفقیت گزارش ایجاد شد. |
+| 102 | `merchant` یافت نشد. |
+| 103 | `merchant` غیرفعال |
+| 104 | `merchant` نامعتبر |
+| 203 | `trackId` نامعتبر می‌باشد. |
+
+### جدول کدهای نتیجه درخواست پرداخت Lazy
+| کد | توضیحات |
+| :--- | :--- |
+| 100 | با موفقیت انجام شد. |
+| 102 | `merchant`یافت نشد. |
+| 103 | `merchant`غیرفعال / عدم امضا قرارداد درگاه مربوطه |
+| 104 | `merchant`نامعتبر |
+| 105 | `amount` باید حداقل 1,000 ریال باشد. |
+| 106 | `callbackUrl`نامعتبر می‌باشد. (باید با http یا https شروع شود و دامنه آن با وب‌سایت ثبت‌شده برای درگاه مرتبط باشد) |
+| 107 | `percentMode`نامعتبر می‌باشد. (تنها 0 و 1 قابل قبول هستند) |
+| 108 | یک یا چند ذی‌نفع در `multiplexingInfos` نامعتبر می‌باشند. |
+| 109 | یک یا چند ذی‌نفع در `multiplexingInfos` غیرفعال می‌باشند. |
+| 110 | در حالت `feeMode: 0`، هیچ آیتمی در `multiplexingInfos` به‌عنوان `wagePayer` مشخص نشده و ذی‌نفع `self` هم در آن وجود ندارد. |
+| 111 | `amount` با مجموع سهم‌ها در `multiplexingInfos` برابر نمی‌باشد. |
+| 112 | موجودی کیف پول کارمزد جهت کسر کارمزد کافی نیست. |
+| 113 | `amount` مبلغ تراکنش از سقف مجاز بیشتر است. (سقف کلی 4,000,000,000 ریال است و ممکن است برای درگاه شما سقف کمتری تعیین شده باشد) |
+| 114 | کد ملی ارسالی نامعتبر است. |
+| 115 |  ip شما در پنل کاربری ثبت نشده است. |
+| 116 | `feeMode` نامعتبر می‌باشد. (تنها عدد صحیح قابل قبول است) |
+| 117 | طول `callbackUrl` بیش از حد مجاز است. (حداکثر 5,000 کاراکتر) |
+| 118 | ساختار `multiplexingInfos` نامعتبر است. (هر آیتم باید یکی از فیلدهای `bankAccount` یا `subMerchantId` را داشته باشد) |
+| 140 | `callbackUrl` ارسال نشده است. |
+| 141 | سهم ذی‌نفعی که کارمزد از آن کسر می‌شود (`wagePayer` یا `self`) از مبلغ کارمزد کمتر است. |
+
+### جدول کدهای نتیجه تایید پرداخت Lazy
+| کد | توضیحات |
+| :--- | :--- |
+| -1 | درخواست دیگری برای این تراکنش در حال پردازش است. |
+| 100 | با موفقیت تایید شد. |
+| 102 | `merchant` یافت نشد. |
+| 103 | `merchant` غیرفعال |
+| 104 | `merchant` نامعتبر |
+| 115 | ip شما در پنل کاربری ثبت نشده است. |
+| 201 | قبلا تایید شده |
+| 202 | سفارش پرداخت نشده یا ناموفق بوده است. (به بخش جداول، جدول وضعیت‌ها مراجعه کنید) |
+| 203 | `trackId` نامعتبر می‌باشد. |
+
+
+---
+<!-- file: docs/official/trust-badge.md -->
+
+# نشان اعتماد زیبال
+
+با توجه به لزوم جلب اعتماد مشتریان جهت انجام پرداختی امن و سریع، می‌توانید با قرار دادن کد زیر در قسمتی از وبسایت خود (مانند فوتر وبسایت)، مشتریان خود را از پردازش پرداخت‌ها توسط زیبال مطلع نمایید.
+
+**کد اسکریپت (پیشنهادی)**
+```html 
+<script src="https://zibal.ir/trust/scripts/zibal-trust-v4.js" type="text/javascript"></script> 
+```
+
+---
+
+**استفاده در Dark Mode**
+```html
+<script src="https://zibal.ir/trust/scripts/zibal-trust-v4.js?theme=dark" type="text/javascript"></script>
+```
+
+---
+
+پس از قراردادن این تکه کد، نشان اعتماد زیبال به شکل زیر در وبسایت شما نمایش داده خواهد شد.
+
+![پرداخت آنلاین زیبال](https://zibal.ir/trust/assets/1.png)
+![پرداخت آنلاین زیبال](https://zibal.ir/trust/assets/2.png)
+
+---
+
+#### نمونه‌ای از تنظیم استایل یا ابعاد برای لوگوی تصویر:
+
+با تغییر مقدار height (که در این مثال 200px در نظر گرفته شده)، می‌توانید ابعاد تصویر را به اندازه‌ی دلخواه تنظیم کنید.
+
+```html 
+<html lang='en'>  <head>
+  <meta charset='UTF-8'>
+  <meta name='viewport' content='width=device-width, initial-scale=1'>
+  <title>Document</title>
+  <style>
+    #zibal{
+        margin: auto;
+    }
+    #zibal img{
+      height: 200px!important;
+    }
+  </style>
+</head>
+<body>
+  <div id='zibal'>
+    <script src="https://zibal.ir/trust/scripts/zibal-trust-v4.js" type="text/javascript"></script>
+  </div>
+</body> 
+</html> 
+```
+
+---
+
+**استفاده در Next.js**
+همان‌طور که می‌دانید در پروژه‌های Next.js می‌بایست از تگ Script استفاده کرد.
+```javascript
+import Script from "next/script";
+
+<div id='zibal'>
+<Script src="https://zibal.ir/trust/scripts/zibal-trust-v4.js" type="text/javascript"/>
+</div>
+```
+
+#### استفاده به صورت HTML خالص (روش جایگزین)
+
+برای نمایش نماد اعتماد زیبال بدون اسکریپت، می‌توانید از کد زیر استفاده کنید.
+
+در این کد، مقدار `{SiteName}` را با دامنه سایت خود بدون `https://` جایگزین کنید. برای مثال اگر آدرس سایت شما `https://zibal.ir` است، مقدار نهایی باید `zibal.ir` باشد؛ یعنی لینک نهایی برای این مثال به شکل `https://gateway.zibal.ir/trustMe/zibal.ir` ساخته می‌شود.
+
+```html
+<div>
+  <a href="https://gateway.zibal.ir/trustMe/{SiteName}" target="_blank" rel="noopener">
+    <img style="max-width: 110px; height: auto;" src="https://zibal.ir/trust/assets/2.png" />
+  </a>
+</div>
+```
+
+
+---
+<!-- file: docs/official/notifications.md -->
+
+# اعلان تراکنش‌ها
+
+شما می‌توانید جهت اطلاع از تراکنش‌های موفقیت‌آمیز از ربات تلگرامی زیبال استفاده کنید.
+تنها کافی‌است وارد [ZibalBot](https://t.me/ZibalBot) شوید و ربات را به حساب کاربری خود متصل نمایید تا تمامی تراکنش‌های تمامی درگاه‌های پرداخت شما، در لحظه به اطلاع شما برسند.
+![ZibalBot](https://help.zibal.ir/wp-content/uploads/2026/06/zibalbot.png)

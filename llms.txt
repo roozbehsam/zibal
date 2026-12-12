@@ -1,0 +1,36 @@
+# Zibal payment gateway (زیبال)
+
+> Docs for the Zibal Iranian payment gateway (IPG) that AI agents can read. Zibal's own docs site is
+> rendered by JavaScript, so tools see an empty page. These docs come from Zibal's official OpenAPI file,
+> plus notes from real integrations and sandbox tests. Base URL: https://gateway.zibal.ir. Sandbox merchant: "zibal".
+
+Everything in one file: [llms-full.txt](https://raw.githubusercontent.com/roozbehsam/zibal/main/llms-full.txt)
+
+## Guides (English)
+
+- [Rules for agents](https://raw.githubusercontent.com/roozbehsam/zibal/main/AGENTS.md): the must-dos in one page
+- [How a payment works](https://raw.githubusercontent.com/roozbehsam/zibal/main/docs/flow.md): request, start, callback, verify, inquiry
+- [Endpoints](https://raw.githubusercontent.com/roozbehsam/zibal/main/docs/endpoints.md): every field of every call
+- [Codes](https://raw.githubusercontent.com/roozbehsam/zibal/main/docs/codes.md): every result and status code
+- [Pitfalls](https://raw.githubusercontent.com/roozbehsam/zibal/main/docs/pitfalls.md): the Referer rule, rial, verify, delivering once
+- [Sandbox](https://raw.githubusercontent.com/roozbehsam/zibal/main/docs/sandbox.md): testing with merchant "zibal"
+- [Lazy method](https://raw.githubusercontent.com/roozbehsam/zibal/main/docs/lazy.md): the JSON-callback variant
+
+## Official text (Persian, generated)
+
+- [Introduction](https://raw.githubusercontent.com/roozbehsam/zibal/main/docs/official/intro.md)
+- [Request](https://raw.githubusercontent.com/roozbehsam/zibal/main/docs/official/request.md)
+- [Start](https://raw.githubusercontent.com/roozbehsam/zibal/main/docs/official/start.md)
+- [Callback](https://raw.githubusercontent.com/roozbehsam/zibal/main/docs/official/callback.md)
+- [Verify](https://raw.githubusercontent.com/roozbehsam/zibal/main/docs/official/verify.md)
+- [Inquiry](https://raw.githubusercontent.com/roozbehsam/zibal/main/docs/official/inquiry.md)
+- [Lazy](https://raw.githubusercontent.com/roozbehsam/zibal/main/docs/official/lazy.md)
+- [Lazy callback](https://raw.githubusercontent.com/roozbehsam/zibal/main/docs/official/lazy-callback.md)
+- [Tables of codes](https://raw.githubusercontent.com/roozbehsam/zibal/main/docs/official/tables.md)
+
+## Optional
+
+- [OpenAPI file (copy)](https://raw.githubusercontent.com/roozbehsam/zibal/main/spec/ipg.json)
+- [OpenAPI file (Zibal)](https://api.zibal.ir/static/helpdocs/ipg.json)
+- [Trust badge](https://raw.githubusercontent.com/roozbehsam/zibal/main/docs/official/trust-badge.md)
+- [Transaction notifications](https://raw.githubusercontent.com/roozbehsam/zibal/main/docs/official/notifications.md)
